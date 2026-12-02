@@ -1,20 +1,22 @@
 """
 Scanner de Diagnóstico de PC
 
-Faz um check-up do computador em três etapas separadas:
-    1. coletar()         mede o estado da máquina (não decide nada)
-    2. analisar()        classifica cada medida em normal, alto ou crítico
-    3. gerar_relatorio() monta um relatório em HTML e abre no navegador
+Faz um check-up do computador, como o scanner de uma oficina faz com um carro.
+O programa é dividido em três etapas independentes:
 
-Uso:
+    dados = coletar()              # só mede, não decide nada
+    resultados = analisar(dados)   # só classifica: normal, alto ou crítico
+    gerar_relatorio(resultados)    # monta o HTML e abre no navegador
+
+Para rodar:
     python diagnostico.py
 """
 
 import html
 import platform
 import re
+import socket
 import subprocess
-import sys
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -23,36 +25,66 @@ import psutil
 
 
 # ---------------------------------------------------------------------------
-# Tabelas de configuração
-# Tudo que alguém pode querer ajustar fica aqui, separado da lógica.
+# Configurações da coleta
 # ---------------------------------------------------------------------------
 
-# 8.8.8.8 é o DNS público do Google: fica sempre no ar, então se ele não
-# responde, o problema quase certamente está na nossa conexão.
+# Servidor DNS público do Google: fica sempre no ar, então serve como teste
+# de "tenho internet?".
 ENDERECO_PING = "8.8.8.8"
-TEMPO_LIMITE_PING_S = 3
 
-# A CPU varia muito de um instante para outro. Medir a média de alguns
+# Quanto tempo esperar a resposta do ping antes de desistir.
+TIMEOUT_PING_SEGUNDOS = 3
+
+# A CPU varia muito de um instante para o outro. Medir a média de alguns
 # segundos evita que um pico momentâneo pareça um problema.
-SEGUNDOS_MEDICAO_CPU = 3
+INTERVALO_CPU_SEGUNDOS = 3
 
-# Sistemas de arquivos que não fazem sentido medir. O squashfs é usado pelos
-# pacotes "snap" do Linux: são imagens somente leitura que aparecem sempre
-# 100% cheias, o que geraria um alarme falso de disco cheio.
-SISTEMAS_IGNORADOS = {"squashfs"}
+# Tipos de partição que não fazem sentido medir:
+# - squashfs: no Linux, cada pacote "snap" vira uma partição sempre 100% cheia
+#   (é só leitura de propósito), o que geraria um alerta falso de disco cheio.
+# - iso9660 / udf: CD e DVD, que também estão sempre "cheios".
+TIPOS_PARTICAO_IGNORADOS = {"squashfs", "iso9660", "udf"}
 
-# Limites de cada nível. Para RAM, CPU e rede, passar do valor piora o nível.
-# Para o disco a regra é invertida: o que importa é o espaço livre, então
-# ficar ABAIXO do valor é que piora.
+
+# ---------------------------------------------------------------------------
+# Configurações da análise
+# ---------------------------------------------------------------------------
+
+# Os três níveis possíveis para qualquer item.
+NORMAL = "normal"
+ALTO = "alto"
+CRITICO = "critico"
+
+# Limites de cada item. Para mudar uma regra, basta mudar o número aqui.
+# RAM, CPU e rede: quanto MAIOR o valor, pior (passou do limite, sobe o nível).
+# Disco: quanto MENOR o espaço livre, pior (ficou abaixo do limite, sobe o nível).
 LIMITES = {
-    "ram":   {"alto": 60,  "critico": 80},   # % de uso
-    "cpu":   {"alto": 60,  "critico": 80},   # % de uso
-    "rede":  {"alto": 100, "critico": 500},  # ms de ping
-    "disco": {"alto": 20,  "critico": 10},   # % livre
+    "ram": {"alto": 60, "critico": 80},     # % de uso
+    "cpu": {"alto": 60, "critico": 80},     # % de uso
+    "rede": {"alto": 100, "critico": 500},  # ms de ping
+    "disco": {"alto": 20, "critico": 10},   # % livre
 }
 
-# Textos que aparecem no relatório. Os ids (RAM-01 etc.) só organizam a
-# tabela por dentro do código; eles nunca aparecem para o usuário.
+# Identificador interno de cada problema. Serve para ligar o resultado da
+# análise ao texto de problema e sugestão do relatório. Não aparece na tela.
+CODIGOS = {
+    ("ram", ALTO): "RAM-01",
+    ("ram", CRITICO): "RAM-02",
+    ("cpu", ALTO): "CPU-01",
+    ("cpu", CRITICO): "CPU-02",
+    ("rede", ALTO): "NET-01",
+    ("rede", CRITICO): "NET-02",
+    ("disco", ALTO): "DSK-01",
+    ("disco", CRITICO): "DSK-02",
+}
+
+
+# ---------------------------------------------------------------------------
+# Configurações do relatório
+# ---------------------------------------------------------------------------
+
+# Texto de cada problema em linguagem simples e o que a pessoa pode fazer.
+# O código (RAM-01 etc.) só organiza a tabela e nunca aparece no relatório.
 TEXTOS = {
     "RAM-01": {
         "problema": "A memória está bastante ocupada, e o computador pode começar a ficar lento.",
@@ -90,65 +122,54 @@ TEXTOS = {
     },
 }
 
-# Qual texto usar para cada combinação de item e nível.
-# Nível normal não tem texto, porque não há problema para explicar.
-ID_DO_TEXTO = {
-    ("ram", "alto"): "RAM-01",   ("ram", "critico"): "RAM-02",
-    ("cpu", "alto"): "CPU-01",   ("cpu", "critico"): "CPU-02",
-    ("rede", "alto"): "NET-01",  ("rede", "critico"): "NET-02",
-    ("disco", "alto"): "DSK-01", ("disco", "critico"): "DSK-02",
-}
+# Como cada nível aparece escrito na tela. O nível vai sempre por extenso,
+# além da cor, para quem não distingue cores (ou imprime em preto e branco).
+NOMES_NIVEL = {NORMAL: "Normal", ALTO: "Alto", CRITICO: "Crítico"}
 
-# Pasta onde os relatórios são salvos, ao lado do programa. Quando ele vira
-# um .exe (PyInstaller), o __file__ aponta para uma pasta temporária que é
-# apagada ao fechar; por isso, nesse caso, usamos a pasta do próprio .exe.
-if getattr(sys, "frozen", False):
-    PASTA_BASE = Path(sys.executable).resolve().parent
-else:
-    PASTA_BASE = Path(__file__).resolve().parent
-PASTA_RELATORIOS = PASTA_BASE / "relatorios"
+# Pasta onde os relatórios são salvos, ao lado deste arquivo.
+PASTA_RELATORIOS = Path(__file__).parent / "relatorios"
 
 
 # ---------------------------------------------------------------------------
-# Etapa 1: Coleta (só mede, não decide nada)
+# Etapa 1: Coleta
 # ---------------------------------------------------------------------------
 
 def medir_rede():
-    """Faz um ping e devolve se está conectado e o tempo de resposta em ms."""
-    # O comando ping muda de um sistema para outro:
-    # no Windows "-n 1" manda um pacote; no Linux/macOS é "-c 1".
+    """Faz um ping e devolve se há conexão e o tempo de resposta em ms."""
+    # O comando ping muda de sistema para sistema:
+    # no Windows "-n 1" manda um pacote e "-w" é o tempo limite em milissegundos;
+    # no Linux/macOS "-c 1" manda um pacote e "-W" é o tempo limite em segundos.
     if platform.system() == "Windows":
-        comando = ["ping", "-n", "1", "-w", str(TEMPO_LIMITE_PING_S * 1000), ENDERECO_PING]
+        comando = ["ping", "-n", "1", "-w", str(TIMEOUT_PING_SEGUNDOS * 1000), ENDERECO_PING]
     else:
-        comando = ["ping", "-c", "1", "-W", str(TEMPO_LIMITE_PING_S), ENDERECO_PING]
+        comando = ["ping", "-c", "1", "-W", str(TIMEOUT_PING_SEGUNDOS), ENDERECO_PING]
 
     sem_internet = {"conectado": False, "ping_ms": None}
 
     try:
-        saida = subprocess.run(
+        processo = subprocess.run(
             comando,
             capture_output=True,
             text=True,
-            errors="replace",  # o terminal do Windows usa outra codificação de acentos
-            timeout=TEMPO_LIMITE_PING_S + 2,  # garante que o programa nunca fica preso
+            errors="ignore",  # o Windows em português usa acentos em outra codificação
+            timeout=TIMEOUT_PING_SEGUNDOS + 2,
         )
-    except (subprocess.TimeoutExpired, OSError):
-        # Qualquer falha ao rodar o ping é tratada como "sem internet":
-        # a coleta só anota e segue em frente, nunca trava.
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        # Sem resposta, ou o comando ping nem existe na máquina:
+        # anotamos "sem internet" e seguimos, sem travar o programa.
         return sem_internet
 
-    # Procura o tempo na saída do ping. Cobre o Linux ("time=16.7 ms") e o
-    # Windows em inglês ("time=16ms", "time<1ms") ou português ("tempo=16ms").
-    achado = re.search(r"(?:time|tempo)[=<]\s*([\d.,]+)\s*ms", saida.stdout)
-
-    # Só conta como conectado se veio um tempo de resposta. Olhar apenas o
-    # código de saída não basta: no Windows, a mensagem "Host de destino
-    # inacessível" vem do próprio roteador e o ping diz que deu certo.
-    if not achado:
+    # Procuramos o tempo na saída do ping, por exemplo:
+    #   Linux:   "time=23.4 ms"
+    #   Windows: "tempo=23ms" ou "tempo<1ms"
+    # Olhar o texto é mais confiável que o código de saída, porque o Windows
+    # às vezes devolve "sucesso" mesmo quando a resposta é "host inacessível".
+    encontrado = re.search(r"[=<]\s*([\d.,]+)\s*ms", processo.stdout)
+    if not encontrado:
         return sem_internet
 
-    ping_ms = float(achado.group(1).replace(",", "."))
-    return {"conectado": True, "ping_ms": round(ping_ms, 1)}
+    tempo_ms = float(encontrado.group(1).replace(",", "."))
+    return {"conectado": True, "ping_ms": round(tempo_ms, 1)}
 
 
 def medir_ram():
@@ -158,38 +179,45 @@ def medir_ram():
 
 def medir_cpu():
     """Devolve o uso médio do processador durante alguns segundos."""
-    return psutil.cpu_percent(interval=SEGUNDOS_MEDICAO_CPU)
+    return psutil.cpu_percent(interval=INTERVALO_CPU_SEGUNDOS)
 
 
 def medir_discos():
-    """Devolve uma lista com o espaço livre (%) de cada partição legível."""
+    """Devolve uma lista com o espaço livre (em %) de cada disco/partição."""
     discos = []
+    dispositivos_vistos = set()
 
-    for particao in psutil.disk_partitions():
-        # Drive de CD/DVD vazio no Windows aparece sem sistema de arquivos.
-        if not particao.fstype or "cdrom" in particao.opts:
+    for particao in psutil.disk_partitions(all=False):
+        # No Windows, um drive de CD aparece com "cdrom" nas opções.
+        if "cdrom" in particao.opts or particao.fstype in TIPOS_PARTICAO_IGNORADOS:
             continue
-        if particao.fstype in SISTEMAS_IGNORADOS:
+
+        # Alguns sistemas montam o mesmo disco em mais de uma pasta.
+        # Medimos cada disco físico só uma vez para não repetir no relatório.
+        if particao.device in dispositivos_vistos:
             continue
 
         try:
             uso = psutil.disk_usage(particao.mountpoint)
-        except OSError:
-            # Partições do sistema sem permissão de leitura: pula sem travar.
+        except (PermissionError, OSError):
+            # Drive de CD vazio ou partição do sistema sem permissão:
+            # pulamos esta e continuamos com as outras.
             continue
 
-        discos.append({
-            "nome": particao.mountpoint,  # "C:\" no Windows, "/" no Linux
-            "livre_percent": round(100 - uso.percent, 1),
-        })
+        dispositivos_vistos.add(particao.device)
+        livre_percent = round(100 - uso.percent, 1)
+        discos.append({"nome": particao.mountpoint, "livre_percent": livre_percent})
 
     return discos
 
 
 def coletar():
-    """Mede tudo, na mesma ordem do fluxograma, e devolve um dicionário."""
+    """Mede o estado do computador. Não classifica nada, só anota os valores.
+
+    A ordem segue o fluxograma: rede, RAM, CPU e discos.
+    """
     return {
-        "computador": platform.node(),
+        "computador": socket.gethostname(),
         "data_hora": datetime.now(),
         "rede": medir_rede(),
         "ram_percent": medir_ram(),
@@ -199,68 +227,78 @@ def coletar():
 
 
 # ---------------------------------------------------------------------------
-# Etapa 2: Análise (só classifica, não mede nada)
-# Em todas as regras o caso mais grave é testado primeiro.
+# Etapa 2: Análise
 # ---------------------------------------------------------------------------
 
-def classificar_uso(percent, limites):
-    """RAM e CPU: quanto mais uso, pior."""
-    if percent > limites["critico"]:
-        return "critico"
-    if percent > limites["alto"]:
-        return "alto"
-    return "normal"
+def classificar_uso(valor, limites):
+    """Classifica um valor em que MAIOR é pior (RAM, CPU, ping).
+
+    Testa primeiro o caso mais grave. Se testasse "acima de 60" antes de
+    "acima de 80", um valor de 90 pararia no primeiro teste e sairia "alto".
+    """
+    if valor > limites["critico"]:
+        return CRITICO
+    if valor > limites["alto"]:
+        return ALTO
+    return NORMAL
+
+
+def classificar_livre(livre_percent, limites):
+    """Classifica o disco, em que MENOR espaço livre é pior (regra invertida)."""
+    if livre_percent < limites["critico"]:
+        return CRITICO
+    if livre_percent < limites["alto"]:
+        return ALTO
+    return NORMAL
 
 
 def classificar_rede(rede, limites):
-    """Rede: sem internet já é crítico, sem nem olhar o tempo do ping."""
+    """Sem internet já é crítico, nem olha o tempo do ping (igual ao fluxograma)."""
     if not rede["conectado"]:
-        return "critico"
-    if rede["ping_ms"] > limites["critico"]:
-        return "critico"
-    if rede["ping_ms"] > limites["alto"]:
-        return "alto"
-    return "normal"
+        return CRITICO
+    return classificar_uso(rede["ping_ms"], limites)
 
 
-def classificar_disco(livre_percent, limites):
-    """Disco: regra invertida, quanto MENOS espaço livre, pior."""
-    if livre_percent < limites["critico"]:
-        return "critico"
-    if livre_percent < limites["alto"]:
-        return "alto"
-    return "normal"
-
-
-def montar_item(tipo, nome, valor, nivel):
-    """Junta o resultado de um item com o id do texto de problema, se houver."""
+def montar_resultado(tipo, nome, valor, nivel):
+    """Junta tudo o que o relatório vai precisar sobre um item."""
     return {
-        "tipo": tipo,
-        "nome": nome,
-        "valor": valor,
-        "nivel": nivel,
-        "id_texto": ID_DO_TEXTO.get((tipo, nivel)),  # None quando é normal
+        "tipo": tipo,          # ram, cpu, rede ou disco
+        "nome": nome,          # como o item aparece no relatório
+        "valor": valor,        # o número medido (None se não deu para medir)
+        "nivel": nivel,        # normal, alto ou critico
+        "codigo": CODIGOS.get((tipo, nivel)),  # None quando está normal
     }
 
 
 def analisar(dados):
-    """Classifica cada medida da coleta e devolve a lista de resultados."""
-    itens = [
-        montar_item("ram", "RAM", dados["ram_percent"],
-                    classificar_uso(dados["ram_percent"], LIMITES["ram"])),
-        montar_item("cpu", "CPU", dados["cpu_percent"],
-                    classificar_uso(dados["cpu_percent"], LIMITES["cpu"])),
-        montar_item("rede", "Rede", dados["rede"],
-                    classificar_rede(dados["rede"], LIMITES["rede"])),
-    ]
+    """Classifica cada item da coleta em normal, alto ou crítico. Não mede nada."""
+    itens = []
 
-    # Cada disco é analisado separadamente.
+    rede = dados["rede"]
+    itens.append(montar_resultado(
+        "rede", "Rede", rede["ping_ms"], classificar_rede(rede, LIMITES["rede"])
+    ))
+
+    itens.append(montar_resultado(
+        "ram", "RAM", dados["ram_percent"],
+        classificar_uso(dados["ram_percent"], LIMITES["ram"]),
+    ))
+
+    itens.append(montar_resultado(
+        "cpu", "CPU", dados["cpu_percent"],
+        classificar_uso(dados["cpu_percent"], LIMITES["cpu"]),
+    ))
+
+    # Cada disco é analisado separadamente: um disco cheio não deve
+    # esconder nem ser escondido pelos outros.
     for disco in dados["discos"]:
-        itens.append(montar_item(
-            "disco", "Disco", disco,
-            classificar_disco(disco["livre_percent"], LIMITES["disco"]),
+        itens.append(montar_resultado(
+            "disco", f"Disco {disco['nome']}", disco["livre_percent"],
+            classificar_livre(disco["livre_percent"], LIMITES["disco"]),
         ))
 
+    # Nome do computador e data passam adiante sem mudança, porque o
+    # relatório só recebe o resultado da análise.
     return {
         "computador": dados["computador"],
         "data_hora": dados["data_hora"],
@@ -272,116 +310,127 @@ def analisar(dados):
 # Etapa 3: Relatório
 # ---------------------------------------------------------------------------
 
-NOME_DO_NIVEL = {"normal": "Normal", "alto": "Alto", "critico": "Crítico"}
-
+# CSS embutido no próprio HTML, para o relatório abrir mesmo sem internet.
+# Cores escolhidas com contraste suficiente entre texto e fundo.
 CSS = """
-* { box-sizing: border-box; }
 body {
     margin: 0;
+    padding: 32px 16px;
     background: #f4f5f7;
     color: #1f2328;
-    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+    font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     font-size: 16px;
     line-height: 1.5;
 }
-main { max-width: 760px; margin: 32px auto; padding: 0 16px; }
-header { margin-bottom: 20px; }
+main { max-width: 760px; margin: 0 auto; }
 h1 { font-size: 24px; margin: 0 0 4px; }
-.info { color: #57606a; margin: 0; }
+.info { color: #57606a; margin: 0 0 24px; }
 .resumo {
-    background: #fff;
+    background: #ffffff;
     border: 1px solid #d0d7de;
-    border-left-width: 6px;
     border-radius: 4px;
-    padding: 14px 18px;
+    padding: 16px 20px;
+    margin-bottom: 24px;
     font-size: 18px;
     font-weight: 600;
-    margin-bottom: 20px;
 }
-.lista { background: #fff; border: 1px solid #d0d7de; border-radius: 4px; }
-.item { padding: 14px 18px; border-top: 1px solid #d0d7de; }
-.item:first-child { border-top: none; }
-.linha { display: flex; align-items: center; gap: 12px; }
-.nome { font-weight: 600; min-width: 70px; }
-.valor { flex: 1; font-variant-numeric: tabular-nums; }
+.item {
+    background: #ffffff;
+    border: 1px solid #d0d7de;
+    border-left-width: 5px;
+    border-radius: 4px;
+    padding: 14px 20px;
+    margin-bottom: 12px;
+}
+.item.normal  { border-left-color: #1a7f37; }
+.item.alto    { border-left-color: #bf8700; }
+.item.critico { border-left-color: #cf222e; }
+.linha { display: flex; align-items: center; gap: 16px; }
+.nome  { font-weight: 600; flex: 1; }
+.valor { font-variant-numeric: tabular-nums; }
 .nivel {
-    font-size: 14px;
-    font-weight: 600;
+    min-width: 72px;
+    text-align: center;
     padding: 2px 10px;
     border-radius: 3px;
-    border: 1px solid;
-    min-width: 76px;
-    text-align: center;
+    font-size: 14px;
+    font-weight: 600;
 }
-.detalhe { margin: 8px 0 0; padding-left: 82px; }
-.detalhe p { margin: 2px 0; }
-.normal  { color: #1a5e2c; background: #e7f4ea; border-color: #9fd3ae; }
-.alto    { color: #6b4b00; background: #fff4d1; border-color: #e5c56b; }
-.critico { color: #9b1c1c; background: #fdeaea; border-color: #eba5a5; }
-.resumo.normal, .resumo.alto, .resumo.critico { background: #fff; }
-footer { color: #57606a; font-size: 14px; margin-top: 16px; }
-@media (max-width: 520px) { .detalhe { padding-left: 0; } }
+.nivel.normal  { background: #dafbe1; color: #116329; }
+.nivel.alto    { background: #fff8c5; color: #6b4b00; }
+.nivel.critico { background: #ffebe9; color: #a40e26; }
+.detalhe { margin: 10px 0 0; }
+.detalhe p { margin: 4px 0; }
+footer { color: #57606a; font-size: 13px; margin-top: 24px; }
 """
 
 
+def formatar_numero(valor):
+    """Escreve o número no padrão brasileiro: 48,4 em vez de 48.4, e 60 em vez de 60.0."""
+    if valor == int(valor):
+        return str(int(valor))
+    return f"{valor:.1f}".replace(".", ",")
+
+
 def formatar_valor(item):
-    """Transforma o valor medido em texto curto, como "87%" ou "45 ms"."""
+    """Transforma o número medido em texto para a pessoa ler."""
     if item["tipo"] == "rede":
-        rede = item["valor"]
-        return f"{rede['ping_ms']:.0f} ms" if rede["conectado"] else "sem internet"
+        if item["valor"] is None:
+            return "Sem internet"
+        return f"{formatar_numero(item['valor'])} ms"
     if item["tipo"] == "disco":
-        # No Windows o nome vem como "C:\"; tirar a barra deixa só "C:".
-        nome = item["valor"]["nome"].rstrip("\\") or item["valor"]["nome"]
-        return f"{nome} {item['valor']['livre_percent']:.0f}% livre"
-    return f"{item['valor']:.0f}%"
+        return f"{formatar_numero(item['valor'])}% livre"
+    return f"{formatar_numero(item['valor'])}% em uso"
 
 
-def texto_resumo(quantidade):
-    if quantidade == 0:
+def texto_resumo(itens):
+    """Conta quantos itens estão em alto ou crítico e escreve a frase do topo."""
+    problemas = sum(1 for item in itens if item["nivel"] != NORMAL)
+    if problemas == 0:
         return "Nenhum problema encontrado"
-    if quantidade == 1:
+    if problemas == 1:
         return "1 problema encontrado"
-    return f"{quantidade} problemas encontrados"
+    return f"{problemas} problemas encontrados"
 
 
-def nivel_mais_grave(itens):
-    niveis = {item["nivel"] for item in itens}
-    for nivel in ("critico", "alto"):
-        if nivel in niveis:
-            return nivel
-    return "normal"
+def montar_item_html(item):
+    """Monta o bloco de um item. Só mostra problema e sugestão se não estiver normal."""
+    # No Windows o disco vem como "C:\", e a barra no fim só atrapalha a leitura.
+    nome = html.escape(item["nome"].rstrip("\\"))
+    nivel = item["nivel"]
+
+    detalhe = ""
+    if item["codigo"]:
+        texto = TEXTOS[item["codigo"]]
+        detalhe = (
+            '<div class="detalhe">'
+            f'<p><strong>Problema:</strong> {texto["problema"]}</p>'
+            f'<p><strong>O que fazer:</strong> {texto["sugestao"]}</p>'
+            "</div>"
+        )
+
+    return (
+        f'<section class="item {nivel}">'
+        '<div class="linha">'
+        f'<span class="nome">{nome}</span>'
+        f'<span class="valor">{formatar_valor(item)}</span>'
+        f'<span class="nivel {nivel}">{NOMES_NIVEL[nivel]}</span>'
+        "</div>"
+        f"{detalhe}"
+        "</section>"
+    )
 
 
 def montar_html(resultados):
-    """Monta o HTML completo do relatório, com o CSS embutido."""
-    itens = resultados["itens"]
-    problemas = [item for item in itens if item["nivel"] != "normal"]
-    # html.escape evita que um nome estranho de computador ou disco quebre a página.
+    """Monta a página completa. Separada de gerar_relatorio() para poder ser testada
+    sem criar arquivo nem abrir o navegador."""
+    # html.escape evita que um nome de computador com caracteres como < ou &
+    # quebre a página.
     computador = html.escape(resultados["computador"])
-    data_hora = f"{resultados['data_hora']:%d/%m/%Y às %H:%M}"
+    data_hora = resultados["data_hora"].strftime("%d/%m/%Y às %H:%M")
+    itens_html = "\n".join(montar_item_html(item) for item in resultados["itens"])
 
-    linhas = []
-    for item in itens:
-        nivel = item["nivel"]
-        bloco = (
-            f'<div class="item">'
-            f'<div class="linha">'
-            f'<span class="nome">{item["nome"]}</span>'
-            f'<span class="valor">{html.escape(formatar_valor(item))}</span>'
-            f'<span class="nivel {nivel}">{NOME_DO_NIVEL[nivel]}</span>'
-            f'</div>'
-        )
-        if item["id_texto"]:
-            texto = TEXTOS[item["id_texto"]]
-            bloco += (
-                f'<div class="detalhe">'
-                f'<p><strong>Problema:</strong> {texto["problema"]}</p>'
-                f'<p><strong>O que fazer:</strong> {texto["sugestao"]}</p>'
-                f'</div>'
-            )
-        linhas.append(bloco + "</div>")
-
-    return f"""<!doctype html>
+    return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
@@ -391,15 +440,10 @@ def montar_html(resultados):
 </head>
 <body>
 <main>
-<header>
 <h1>Diagnóstico do computador</h1>
-<p class="info">Computador: <strong>{computador}</strong></p>
-<p class="info">Data e hora: {data_hora}</p>
-</header>
-<div class="resumo {nivel_mais_grave(itens)}">{texto_resumo(len(problemas))}</div>
-<div class="lista">
-{"".join(linhas)}
-</div>
+<p class="info">Computador: {computador} | Data: {data_hora}</p>
+<div class="resumo">{texto_resumo(resultados["itens"])}</div>
+{itens_html}
 <footer>Gerado pelo Scanner de Diagnóstico de PC.</footer>
 </main>
 </body>
@@ -407,17 +451,19 @@ def montar_html(resultados):
 """
 
 
-def gerar_relatorio(resultados, abrir=True):
-    """Salva o relatório em HTML e abre no navegador. Devolve o caminho do arquivo."""
+def gerar_relatorio(resultados, abrir_navegador=True):
+    """Salva o relatório em HTML na pasta relatorios/ e abre no navegador."""
     PASTA_RELATORIOS.mkdir(exist_ok=True)
-    # Data e hora no nome do arquivo: assim um relatório novo não apaga o
-    # anterior, e dá para comparar o "antes" e o "depois" de um atendimento.
-    nome = f"diagnostico_{resultados['data_hora']:%Y-%m-%d_%H-%M-%S}.html"
-    caminho = PASTA_RELATORIOS / nome
+
+    # A data e hora no nome do arquivo evitam apagar diagnósticos anteriores,
+    # o que permite comparar o antes e o depois de um conserto.
+    nome_arquivo = resultados["data_hora"].strftime("diagnostico_%Y-%m-%d_%H-%M-%S.html")
+    caminho = PASTA_RELATORIOS / nome_arquivo
     caminho.write_text(montar_html(resultados), encoding="utf-8")
 
-    if abrir:
-        webbrowser.open(caminho.as_uri())
+    if abrir_navegador:
+        webbrowser.open(caminho.resolve().as_uri())
+
     return caminho
 
 
@@ -426,11 +472,9 @@ def gerar_relatorio(resultados, abrir=True):
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    print(f"Coletando dados (leva uns {SEGUNDOS_MEDICAO_CPU + 2} segundos)...")
+    print("Coletando dados (leva alguns segundos por causa da média da CPU)...")
     dados = coletar()
     resultados = analisar(dados)
     caminho = gerar_relatorio(resultados)
-
-    problemas = sum(1 for item in resultados["itens"] if item["nivel"] != "normal")
-    print(texto_resumo(problemas) + ".")
+    print(texto_resumo(resultados["itens"]))
     print(f"Relatório salvo em: {caminho}")
