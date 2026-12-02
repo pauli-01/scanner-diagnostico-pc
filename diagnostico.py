@@ -45,6 +45,11 @@ INTERVALO_CPU_SEGUNDOS = 3
 # - iso9660 / udf: CD e DVD, que também estão sempre "cheios".
 TIPOS_PARTICAO_IGNORADOS = {"squashfs", "iso9660", "udf"}
 
+# Partições pequenas que o Linux usa só para ligar o computador (boot).
+# O usuário não guarda arquivos nelas, então não faz sentido aparecerem
+# no relatório como se fossem um disco.
+PARTICOES_SISTEMA_IGNORADAS = {"/boot", "/boot/efi", "/efi"}
+
 
 # ---------------------------------------------------------------------------
 # Configurações da análise
@@ -190,6 +195,9 @@ def medir_discos():
     for particao in psutil.disk_partitions(all=False):
         # No Windows, um drive de CD aparece com "cdrom" nas opções.
         if "cdrom" in particao.opts or particao.fstype in TIPOS_PARTICAO_IGNORADOS:
+            continue
+
+        if particao.mountpoint in PARTICOES_SISTEMA_IGNORADAS:
             continue
 
         # Alguns sistemas montam o mesmo disco em mais de uma pasta.

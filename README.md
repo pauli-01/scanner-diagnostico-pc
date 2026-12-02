@@ -49,7 +49,7 @@ A coleta segue a ordem do fluxograma:
 | Rede   | Ping em 8.8.8.8 (DNS do Google). Se não responder, anota "sem internet" e segue, sem travar. |
 | RAM    | Porcentagem de memória em uso. |
 | CPU    | Uso médio do processador durante 3 segundos, para um pico momentâneo não virar alarme falso. |
-| Discos | Espaço livre de cada partição. CD/DVD, partições sem permissão e imagens de pacotes snap do Linux (sempre 100% cheias) são ignorados. |
+| Discos | Espaço livre de cada partição. CD/DVD, partições sem permissão, partições de boot do Linux (/boot e /boot/efi) e imagens de pacotes snap (sempre 100% cheias) são ignorados. |
 
 ## Limites
 
